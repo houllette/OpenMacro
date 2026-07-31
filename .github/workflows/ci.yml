@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MIX_ENV: test
+
+jobs:
+  # The template repo has no mix project until you run a generator.
+  # This job lets CI pass on the bare template and auto-enables the
+  # credo/dialyzer steps once those deps appear in mix.exs.
+  detect:
+    name: Detect project
+    runs-on: ubuntu-latest
+    outputs:
+      has_project: ${{ steps.check.outputs.has_project }}
+      has_credo: ${{ steps.check.outputs.has_credo }}
+      has_dialyxir: ${{ steps.check.outputs.has_dialyxir }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        run: |
+          if [ -f mix.exs ]; then
+            echo "has_project=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_project=false" >> "$GITHUB_OUTPUT"
+            echo "No mix.exs found — repo not bootstrapped yet, skipping CI."
+          fi
+          grep -q ':credo' mix.exs 2>/dev/null \
+            && echo "has_credo=true" >> "$GITHUB_OUTPUT" \
+            || echo "has_credo=false" >> "$GITHUB_OUTPUT"
+          grep -q ':dialyxir' mix.exs 2>/dev/null \
+            && echo "has_dialyxir=true" >> "$GITHUB_OUTPUT" \
+            || echo "has_dialyxir=false" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Lint & test
+    runs-on: ubuntu-latest
+    needs: detect
+    if: needs.detect.outputs.has_project == 'true'
+
+    # Remove this block (and DATABASE_URL below) if the project doesn't use
+    # Ecto + Postgres. Defaults match what `mix phx.new` generates for test.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up BEAM
+        id: beam
+        uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      - name: Cache deps and build
+        uses: actions/cache@v6
+        with:
+          path: |
+            deps
+            _build
+          key: mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Check for unused dependencies
+        run: mix deps.unlock --check-unused
+
+      - name: Audit for retired packages
+        run: mix hex.audit
+
+      - name: Compile (warnings as errors)
+        run: mix compile --warnings-as-errors
+
+      - name: Check formatting
+        run: mix format --check-formatted
+
+      - name: Credo
+        if: needs.detect.outputs.has_credo == 'true'
+        run: mix credo --strict
+
+      - name: Run tests
+        run: mix test
+
+  dialyzer:
+    name: Dialyzer
+    runs-on: ubuntu-latest
+    needs: detect
+    if: needs.detect.outputs.has_project == 'true' && needs.detect.outputs.has_dialyxir == 'true'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up BEAM
+        id: beam
+        uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      - name: Cache deps and build
+        uses: actions/cache@v6
+        with:
+          path: |
+            deps
+            _build
+          key: mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
+
+      # PLTs are expensive to build; cache them separately so a mix.lock
+      # change doesn't force a full rebuild. Expects the dialyxir config in
+      # mix.exs to write PLTs to priv/plts (see README).
+      - name: Cache PLTs
+        uses: actions/cache@v6
+        with:
+          path: priv/plts
+          key: plt-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            plt-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Dialyzer
+        run: mix dialyzer --format github
