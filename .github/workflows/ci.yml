@@ -49,8 +49,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.has_project == 'true'
 
-    # Remove this block (and DATABASE_URL below) if the project doesn't use
-    # Ecto + Postgres. Defaults match what `mix phx.new` generates for test.
+    # Credentials match config/test.exs (postgres/postgres on localhost:5432).
     services:
       postgres:
         image: postgres:17
